@@ -1,0 +1,137 @@
+name: Cloud APK and DMG
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/guo-cloud.yml'
+      - 'guoapp-*-source.zip'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guo-cloud-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PACKAGE_NAME: com.guoapp.routecheck.cloud
+  APP_DISPLAY_NAME: 小果影视（云端测试）
+  REQUIRE_STARTUP_TERMS: 'false'
+  PUB_HOSTED_URL: https://pub.dev
+  GOSUMDB: sum.golang.org
+  GOPROXY: https://proxy.golang.org,direct
+  BUNDLED_MODULES: bundled-modules/hongguo,bundled-modules/ikanbot
+  PYTHONUTF8: '1'
+
+jobs:
+  package:
+    name: Build ${{ matrix.format }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - format: APK
+            runner: ubuntu-24.04
+            platform: android
+            extension: apk
+          - format: DMG
+            runner: macos-latest
+            platform: macos
+            extension: dmg
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Load project sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          if not Path('pubspec.yaml').is_file():
+            archives = sorted(Path('.').glob('guoapp-*-source.zip'))
+            if len(archives) != 1:
+                raise SystemExit('请在仓库根目录保留一个 guoapp-*-source.zip，或直接提交解压后的完整工程。')
+            with ZipFile(archives[0]) as source:
+                for entry in source.infolist():
+                    name = Path(entry.filename)
+                    if name.is_absolute() or '..' in name.parts or '.git' in name.parts:
+                        raise SystemExit('无效的归档路径')
+                    if name.parts[:2] != ('.github', 'workflows'):
+                        source.extract(entry)
+          PY
+          test -f pubspec.yaml
+          test -f native/go.mod
+          test -f scripts/build_macos.py
+          test -f scripts/build_android.py
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/go.mod
+          cache-dependency-path: native/go.sum
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+      - name: Fetch and verify bundled modules
+        run: python scripts/prepare_cloud_modules.py
+      - name: Set up Java
+        if: matrix.platform == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        if: matrix.platform == 'android'
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-36'
+      - name: Build ARM64 APK
+        if: matrix.platform == 'android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager 'ndk;28.2.13676358' 'build-tools;36.0.0'
+          flutter pub get --enforce-lockfile
+          python scripts/build_android.py --abi arm64-v8a
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose dist/android/*-arm64-v8a.apk
+      - name: Build and verify universal DMG
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+          if ! command -v pod >/dev/null 2>&1; then
+            brew install cocoapods
+          fi
+          python -m pip install dmgbuild Pillow
+          flutter precache --macos
+          python scripts/build_macos.py
+          hdiutil verify dist/macos/*-macos-universal.dmg
+      - name: Record checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "dist/${{ matrix.platform }}"
+          shasum -a 256 *.${{ matrix.extension }} > SHA256SUMS.txt
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload ${{ matrix.format }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: guoapp-${{ matrix.format }}-${{ github.run_number }}
+          path: |
+            dist/${{ matrix.platform }}/*.${{ matrix.extension }}
+            dist/${{ matrix.platform }}/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
